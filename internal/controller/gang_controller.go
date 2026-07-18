@@ -16,6 +16,7 @@ import (
 	"k8s.io/apimachinery/pkg/types"
 	ctrl "sigs.k8s.io/controller-runtime"
 	"sigs.k8s.io/controller-runtime/pkg/client"
+	"sigs.k8s.io/controller-runtime/pkg/controller/controllerutil"
 	"sigs.k8s.io/controller-runtime/pkg/handler"
 	"sigs.k8s.io/controller-runtime/pkg/log"
 	"sigs.k8s.io/controller-runtime/pkg/reconcile"
@@ -48,12 +49,18 @@ func (r *GangReconciler) now() time.Time {
 	return time.Now()
 }
 
+// Finalizer is attached to every Gang so member pods are ungated before the
+// object goes away: without it, deleting a Pending gang would strand its
+// pods behind a gate nothing will ever remove.
+const Finalizer = "scheduling.rbumg.dev/finalizer"
+
 // capacityRequeue is how long to wait before re-running a capacity check
 // that blocked admission. Nothing watches node capacity, so this polls.
 const capacityRequeue = 15 * time.Second
 
 // +kubebuilder:rbac:groups=scheduling.rbumg.dev,resources=gangs,verbs=get;list;watch;update;patch
 // +kubebuilder:rbac:groups=scheduling.rbumg.dev,resources=gangs/status,verbs=get;update;patch
+// +kubebuilder:rbac:groups=scheduling.rbumg.dev,resources=gangs/finalizers,verbs=update
 // +kubebuilder:rbac:groups="",resources=pods,verbs=get;list;watch;update;patch;delete
 // +kubebuilder:rbac:groups="",resources=nodes,verbs=get;list;watch
 
@@ -70,8 +77,26 @@ func (r *GangReconciler) Reconcile(ctx context.Context, req ctrl.Request) (ctrl.
 	}
 	gated := gatedPods(members)
 
+	if !gang.DeletionTimestamp.IsZero() {
+		return r.finalize(ctx, gang, gated)
+	}
+	if controllerutil.AddFinalizer(gang, Finalizer) {
+		if err := r.Update(ctx, gang); err != nil {
+			return ctrl.Result{}, fmt.Errorf("adding finalizer: %w", err)
+		}
+	}
+
 	switch gang.Status.Phase {
-	case schedulingv1alpha1.GangReady, schedulingv1alpha1.GangReleased, schedulingv1alpha1.GangTimedOut:
+	case schedulingv1alpha1.GangReady, schedulingv1alpha1.GangReleased:
+		// Terminal for admission, but new gated members can still appear:
+		// stragglers (restarted or late pods of an admitted gang) must not
+		// wait behind a gate nobody counts anymore. This branch also
+		// finishes partial releases after a crash mid-admission.
+		return r.converge(ctx, gang, gated)
+	case schedulingv1alpha1.GangTimedOut:
+		// Deliberately inert: with policy Keep the operator decides what
+		// happens next, with Delete recreated pods are gated again and the
+		// workload stays parked until the Gang is recreated.
 		return ctrl.Result{}, nil
 	}
 
@@ -155,22 +180,15 @@ func (r *GangReconciler) timeOut(ctx context.Context, gang *schedulingv1alpha1.G
 	})
 }
 
-// admit releases every gated member and marks the gang Ready. Gate removal
-// is the point of no return: it happens for all members in this single
-// reconcile pass, never for a subset by design.
+// admit marks the gang Ready, then releases every gated member in this same
+// reconcile pass. The status flip comes first so that admission survives a
+// crash mid-release: a Ready gang keeps shedding gates via converge until
+// none remain, so the decision is atomic even when the pod updates are not.
 func (r *GangReconciler) admit(ctx context.Context, gang *schedulingv1alpha1.Gang, gated []corev1.Pod) (ctrl.Result, error) {
-	released, err := r.releaseMembers(ctx, gated)
-	if err != nil {
-		// Partial release: some members are already free. Requeue and keep
-		// stripping until the gang converges on fully released.
-		return ctrl.Result{}, fmt.Errorf("released %d of %d members: %w", released, len(gated), err)
-	}
-	log.FromContext(ctx).Info("gang admitted", "members", len(gated), "minMember", gang.Spec.MinMember)
-
-	now := metav1.Now()
-	return ctrl.Result{}, r.patchStatus(ctx, gang, func(st *schedulingv1alpha1.GangStatus) {
+	now := metav1.NewTime(r.now())
+	if err := r.patchStatus(ctx, gang, func(st *schedulingv1alpha1.GangStatus) {
 		st.Phase = schedulingv1alpha1.GangReady
-		st.GatedPods = 0
+		st.GatedPods = int32(len(gated))
 		if st.AdmittedAt == nil {
 			st.AdmittedAt = &now
 		}
@@ -181,7 +199,36 @@ func (r *GangReconciler) admit(ctx context.Context, gang *schedulingv1alpha1.Gan
 			Message:            fmt.Sprintf("%d gated members reached quorum of %d; all gates removed", len(gated), gang.Spec.MinMember),
 			ObservedGeneration: gang.Generation,
 		})
+	}); err != nil {
+		return ctrl.Result{}, fmt.Errorf("recording admission: %w", err)
+	}
+	log.FromContext(ctx).Info("gang admitted", "members", len(gated), "minMember", gang.Spec.MinMember)
+	return r.converge(ctx, gang, gated)
+}
+
+// converge strips the gate from every remaining gated member of an admitted
+// (Ready) or Released gang and keeps status.gatedPods honest.
+func (r *GangReconciler) converge(ctx context.Context, gang *schedulingv1alpha1.Gang, gated []corev1.Pod) (ctrl.Result, error) {
+	released, err := r.releaseMembers(ctx, gated)
+	if err != nil {
+		return ctrl.Result{}, fmt.Errorf("released %d of %d members: %w", released, len(gated), err)
+	}
+	return ctrl.Result{}, r.patchStatus(ctx, gang, func(st *schedulingv1alpha1.GangStatus) {
+		st.GatedPods = 0
 	})
+}
+
+// finalize releases any still-gated members and drops the finalizer so the
+// Gang can go away without stranding pods behind a gate.
+func (r *GangReconciler) finalize(ctx context.Context, gang *schedulingv1alpha1.Gang, gated []corev1.Pod) (ctrl.Result, error) {
+	if !controllerutil.ContainsFinalizer(gang, Finalizer) {
+		return ctrl.Result{}, nil
+	}
+	if _, err := r.releaseMembers(ctx, gated); err != nil {
+		return ctrl.Result{}, fmt.Errorf("releasing members during finalize: %w", err)
+	}
+	controllerutil.RemoveFinalizer(gang, Finalizer)
+	return ctrl.Result{}, r.Update(ctx, gang)
 }
 
 // capacityVerdict is a non-fitting capacity answer, shaped for a condition.
