@@ -40,6 +40,7 @@ func main() {
 		enableWebhook        bool
 		webhookPort          int
 		webhookCertDir       string
+		strictCapacity       bool
 	)
 	flag.StringVar(&metricsAddr, "metrics-bind-address", ":8080", "The address the metrics endpoint binds to.")
 	flag.StringVar(&probeAddr, "health-probe-bind-address", ":8081", "The address the health probe endpoint binds to.")
@@ -54,6 +55,9 @@ func main() {
 	flag.StringVar(&webhookCertDir, "webhook-cert-dir", "",
 		"Directory holding tls.crt and tls.key for the webhook server. "+
 			"Defaults to controller-runtime's /tmp/k8s-webhook-server/serving-certs.")
+	flag.BoolVar(&strictCapacity, "strict-capacity", false,
+		"Block admission when the advisory capacity check cannot run. "+
+			"By default an erroring check admits permissively.")
 	opts := zap.Options{Development: false}
 	opts.BindFlags(flag.CommandLine)
 	flag.Parse()
@@ -87,8 +91,9 @@ func main() {
 	}
 
 	if err := (&controller.GangReconciler{
-		Client: mgr.GetClient(),
-		Scheme: mgr.GetScheme(),
+		Client:         mgr.GetClient(),
+		Scheme:         mgr.GetScheme(),
+		StrictCapacity: strictCapacity,
 	}).SetupWithManager(mgr); err != nil {
 		setupLog.Error(err, "unable to create controller", "controller", "Gang")
 		os.Exit(1)

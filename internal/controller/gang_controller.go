@@ -6,6 +6,7 @@ import (
 	"context"
 	"errors"
 	"fmt"
+	"time"
 
 	corev1 "k8s.io/api/core/v1"
 	apierrors "k8s.io/apimachinery/pkg/api/errors"
@@ -20,18 +21,30 @@ import (
 	"sigs.k8s.io/controller-runtime/pkg/reconcile"
 
 	schedulingv1alpha1 "github.com/rbumg/gangway/api/v1alpha1"
+	"github.com/rbumg/gangway/internal/capacity"
 )
 
 // GangReconciler admits Gangs: it watches member pods and removes their
-// scheduling gates in one pass once minMember of them are waiting.
+// scheduling gates in one pass once minMember of them are waiting and the
+// advisory capacity check passes.
 type GangReconciler struct {
 	client.Client
 	Scheme *runtime.Scheme
+
+	// StrictCapacity makes a failing (erroring) capacity check block
+	// admission instead of admitting anyway. Insufficient capacity blocks in
+	// both modes; this flag only decides what an unanswerable check means.
+	StrictCapacity bool
 }
+
+// capacityRequeue is how long to wait before re-running a capacity check
+// that blocked admission. Nothing watches node capacity, so this polls.
+const capacityRequeue = 15 * time.Second
 
 // +kubebuilder:rbac:groups=scheduling.rbumg.dev,resources=gangs,verbs=get;list;watch;update;patch
 // +kubebuilder:rbac:groups=scheduling.rbumg.dev,resources=gangs/status,verbs=get;update;patch
 // +kubebuilder:rbac:groups="",resources=pods,verbs=get;list;watch;update;patch
+// +kubebuilder:rbac:groups="",resources=nodes,verbs=get;list;watch
 
 // Reconcile drives one Gang toward admission.
 func (r *GangReconciler) Reconcile(ctx context.Context, req ctrl.Request) (ctrl.Result, error) {
@@ -52,6 +65,13 @@ func (r *GangReconciler) Reconcile(ctx context.Context, req ctrl.Request) (ctrl.
 	}
 
 	if int32(len(gated)) >= gang.Spec.MinMember {
+		if res, ok := r.checkCapacity(ctx, gang); !ok {
+			result, err := r.stayPending(ctx, gang, len(gated), res.reason, res.message)
+			if err == nil {
+				result.RequeueAfter = capacityRequeue
+			}
+			return result, err
+		}
 		return r.admit(ctx, gang, gated)
 	}
 	return r.stayPending(ctx, gang, len(gated), schedulingv1alpha1.ReasonWaitingForQuorum,
@@ -85,6 +105,40 @@ func (r *GangReconciler) admit(ctx context.Context, gang *schedulingv1alpha1.Gan
 			ObservedGeneration: gang.Generation,
 		})
 	})
+}
+
+// capacityVerdict is a non-fitting capacity answer, shaped for a condition.
+type capacityVerdict struct {
+	reason  string
+	message string
+}
+
+// checkCapacity runs the advisory capacity check for a gang at quorum. It
+// returns ok=true when admission may proceed: the estimate fits, no
+// estimate is declared, or the check errored while running permissive (the
+// default). With StrictCapacity an erroring check blocks admission.
+func (r *GangReconciler) checkCapacity(ctx context.Context, gang *schedulingv1alpha1.Gang) (capacityVerdict, bool) {
+	if len(gang.Spec.ResourceEstimate) == 0 {
+		return capacityVerdict{}, true
+	}
+	res, err := capacity.Check(ctx, r.Client, gang.Spec.ResourceEstimate, gang.Spec.MinMember)
+	if err != nil {
+		if r.StrictCapacity {
+			return capacityVerdict{
+				reason:  schedulingv1alpha1.ReasonCapacityCheckFailed,
+				message: fmt.Sprintf("strict capacity mode and the check could not run: %v", err),
+			}, false
+		}
+		log.FromContext(ctx).Error(err, "capacity check failed; admitting permissively")
+		return capacityVerdict{}, true
+	}
+	if !res.Fits {
+		return capacityVerdict{
+			reason:  schedulingv1alpha1.ReasonInsufficientCapacity,
+			message: res.Message,
+		}, false
+	}
+	return capacityVerdict{}, true
 }
 
 // stayPending records why the gang is not admitted yet.
