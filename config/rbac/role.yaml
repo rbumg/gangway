@@ -1,0 +1,49 @@
+---
+apiVersion: rbac.authorization.k8s.io/v1
+kind: ClusterRole
+metadata:
+  name: gangway-manager
+rules:
+- apiGroups:
+  - ""
+  resources:
+  - nodes
+  verbs:
+  - get
+  - list
+  - watch
+- apiGroups:
+  - ""
+  resources:
+  - pods
+  verbs:
+  - delete
+  - get
+  - list
+  - patch
+  - update
+  - watch
+- apiGroups:
+  - scheduling.rbumg.dev
+  resources:
+  - gangs
+  verbs:
+  - get
+  - list
+  - patch
+  - update
+  - watch
+- apiGroups:
+  - scheduling.rbumg.dev
+  resources:
+  - gangs/finalizers
+  verbs:
+  - update
+- apiGroups:
+  - scheduling.rbumg.dev
+  resources:
+  - gangs/status
+  verbs:
+  - get
+  - patch
+  - update

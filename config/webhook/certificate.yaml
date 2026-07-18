@@ -1,0 +1,24 @@
+# Webhook serving certificate via cert-manager (https://cert-manager.io).
+# Optional: if cert-manager is not installed, use hack/webhook-certs.sh to
+# create the same Secret from a self-signed CA and patch the caBundle.
+apiVersion: cert-manager.io/v1
+kind: Issuer
+metadata:
+  name: gangway-selfsigned
+  namespace: gangway-system
+spec:
+  selfSigned: {}
+---
+apiVersion: cert-manager.io/v1
+kind: Certificate
+metadata:
+  name: gangway-webhook-cert
+  namespace: gangway-system
+spec:
+  secretName: gangway-webhook-cert
+  dnsNames:
+  - gangway-webhook.gangway-system.svc
+  - gangway-webhook.gangway-system.svc.cluster.local
+  issuerRef:
+    name: gangway-selfsigned
+    kind: Issuer

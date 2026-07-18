@@ -1,0 +1,41 @@
+# Permissions required by the controller-runtime leader-election machinery.
+# Only needed when the manager is started with --leader-elect.
+apiVersion: rbac.authorization.k8s.io/v1
+kind: Role
+metadata:
+  name: gangway-leader-election
+  namespace: gangway-system
+rules:
+- apiGroups:
+  - coordination.k8s.io
+  resources:
+  - leases
+  verbs:
+  - get
+  - list
+  - watch
+  - create
+  - update
+  - patch
+  - delete
+- apiGroups:
+  - ""
+  resources:
+  - events
+  verbs:
+  - create
+  - patch
+---
+apiVersion: rbac.authorization.k8s.io/v1
+kind: RoleBinding
+metadata:
+  name: gangway-leader-election
+  namespace: gangway-system
+roleRef:
+  apiGroup: rbac.authorization.k8s.io
+  kind: Role
+  name: gangway-leader-election
+subjects:
+- kind: ServiceAccount
+  name: gangway-controller
+  namespace: gangway-system

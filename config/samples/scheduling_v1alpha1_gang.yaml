@@ -1,0 +1,47 @@
+# A gang for an 8-worker training job: no worker pod is handed to the
+# scheduler until all 8 are waiting and ~8 GPUs look free. If that never
+# happens within 10 minutes, the workers are deleted (the Job controller
+# recreates them gated, so the workload stays parked until the Gang is
+# recreated).
+apiVersion: scheduling.rbumg.dev/v1alpha1
+kind: Gang
+metadata:
+  name: train-llm
+  namespace: default
+spec:
+  minMember: 8
+  timeoutSeconds: 600
+  timeoutPolicy: Delete
+  resourceEstimate:
+    cpu: "4"
+    memory: 16Gi
+    nvidia.com/gpu: "1"
+---
+# The workload: membership is nothing but the pod-template label. Any
+# pod-producing controller works the same way.
+apiVersion: batch/v1
+kind: Job
+metadata:
+  name: train-llm
+  namespace: default
+spec:
+  completions: 8
+  parallelism: 8
+  completionMode: Indexed
+  template:
+    metadata:
+      labels:
+        scheduling.rbumg.dev/gang: train-llm
+    spec:
+      restartPolicy: Never
+      containers:
+      - name: worker
+        image: ghcr.io/acme/trainer:2.3
+        args: ["--role=worker"]
+        resources:
+          requests:
+            cpu: "4"
+            memory: 16Gi
+            nvidia.com/gpu: "1"
+          limits:
+            nvidia.com/gpu: "1"
