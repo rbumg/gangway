@@ -35,6 +35,17 @@ type GangReconciler struct {
 	// admission instead of admitting anyway. Insufficient capacity blocks in
 	// both modes; this flag only decides what an unanswerable check means.
 	StrictCapacity bool
+
+	// Now returns the current time; tests replace it. Nil means time.Now.
+	Now func() time.Time
+}
+
+// now returns the reconciler's notion of the current time.
+func (r *GangReconciler) now() time.Time {
+	if r.Now != nil {
+		return r.Now()
+	}
+	return time.Now()
 }
 
 // capacityRequeue is how long to wait before re-running a capacity check
@@ -43,7 +54,7 @@ const capacityRequeue = 15 * time.Second
 
 // +kubebuilder:rbac:groups=scheduling.rbumg.dev,resources=gangs,verbs=get;list;watch;update;patch
 // +kubebuilder:rbac:groups=scheduling.rbumg.dev,resources=gangs/status,verbs=get;update;patch
-// +kubebuilder:rbac:groups="",resources=pods,verbs=get;list;watch;update;patch
+// +kubebuilder:rbac:groups="",resources=pods,verbs=get;list;watch;update;patch;delete
 // +kubebuilder:rbac:groups="",resources=nodes,verbs=get;list;watch
 
 // Reconcile drives one Gang toward admission.
@@ -74,8 +85,74 @@ func (r *GangReconciler) Reconcile(ctx context.Context, req ctrl.Request) (ctrl.
 		}
 		return r.admit(ctx, gang, gated)
 	}
-	return r.stayPending(ctx, gang, len(gated), schedulingv1alpha1.ReasonWaitingForQuorum,
+
+	remaining, expired := r.timeoutState(gang)
+	if expired {
+		return r.timeOut(ctx, gang, gated)
+	}
+	result, err := r.stayPending(ctx, gang, len(gated), schedulingv1alpha1.ReasonWaitingForQuorum,
 		fmt.Sprintf("gang has %d of %d required gated members", len(gated), gang.Spec.MinMember))
+	if err == nil && remaining > 0 {
+		result.RequeueAfter = remaining
+	}
+	return result, err
+}
+
+// timeoutState reports how long until this gang's timeout, and whether it
+// has already expired. A gang without timeoutSeconds never expires. The
+// deadline anchors on the Gang's creation, not on its first member pod:
+// predictable, and immune to pods flapping.
+func (r *GangReconciler) timeoutState(gang *schedulingv1alpha1.Gang) (time.Duration, bool) {
+	if gang.Spec.TimeoutSeconds <= 0 {
+		return 0, false
+	}
+	deadline := gang.CreationTimestamp.Add(time.Duration(gang.Spec.TimeoutSeconds) * time.Second)
+	remaining := deadline.Sub(r.now())
+	return remaining, remaining <= 0
+}
+
+// timeOut applies the gang's timeout policy and moves it to a terminal
+// phase: TimedOut for Keep and Delete, Released for Release.
+func (r *GangReconciler) timeOut(ctx context.Context, gang *schedulingv1alpha1.Gang, gated []corev1.Pod) (ctrl.Result, error) {
+	base := fmt.Sprintf("gang did not reach quorum of %d within %ds", gang.Spec.MinMember, gang.Spec.TimeoutSeconds)
+	phase := schedulingv1alpha1.GangTimedOut
+	reason := schedulingv1alpha1.ReasonTimedOut
+	gatedAfter := len(gated)
+	var message string
+
+	switch gang.Spec.TimeoutPolicy {
+	case schedulingv1alpha1.TimeoutDelete:
+		for i := range gated {
+			if err := r.Delete(ctx, &gated[i]); err != nil && !apierrors.IsNotFound(err) {
+				return ctrl.Result{}, fmt.Errorf("deleting member pod %s: %w", gated[i].Name, err)
+			}
+		}
+		gatedAfter = 0
+		message = fmt.Sprintf("%s; %d gated member pods deleted", base, len(gated))
+	case schedulingv1alpha1.TimeoutRelease:
+		if _, err := r.releaseMembers(ctx, gated); err != nil {
+			return ctrl.Result{}, fmt.Errorf("releasing members on timeout: %w", err)
+		}
+		phase = schedulingv1alpha1.GangReleased
+		reason = schedulingv1alpha1.ReasonReleased
+		gatedAfter = 0
+		message = fmt.Sprintf("%s; gates removed, members handed to the scheduler individually", base)
+	default: // TimeoutKeep
+		message = fmt.Sprintf("%s; %d member pods remain gated", base, len(gated))
+	}
+
+	log.FromContext(ctx).Info("gang timed out", "policy", gang.Spec.TimeoutPolicy, "phase", phase)
+	return ctrl.Result{}, r.patchStatus(ctx, gang, func(st *schedulingv1alpha1.GangStatus) {
+		st.Phase = phase
+		st.GatedPods = int32(gatedAfter)
+		meta.SetStatusCondition(&st.Conditions, metav1.Condition{
+			Type:               schedulingv1alpha1.ConditionAdmitted,
+			Status:             metav1.ConditionFalse,
+			Reason:             reason,
+			Message:            message,
+			ObservedGeneration: gang.Generation,
+		})
+	})
 }
 
 // admit releases every gated member and marks the gang Ready. Gate removal
