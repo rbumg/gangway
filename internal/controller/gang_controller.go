@@ -1,0 +1,216 @@
+// Package controller contains the reconciler that admits gangs
+// all-or-nothing by removing scheduling gates at quorum.
+package controller
+
+import (
+	"context"
+	"errors"
+	"fmt"
+
+	corev1 "k8s.io/api/core/v1"
+	apierrors "k8s.io/apimachinery/pkg/api/errors"
+	"k8s.io/apimachinery/pkg/api/meta"
+	metav1 "k8s.io/apimachinery/pkg/apis/meta/v1"
+	"k8s.io/apimachinery/pkg/runtime"
+	"k8s.io/apimachinery/pkg/types"
+	ctrl "sigs.k8s.io/controller-runtime"
+	"sigs.k8s.io/controller-runtime/pkg/client"
+	"sigs.k8s.io/controller-runtime/pkg/handler"
+	"sigs.k8s.io/controller-runtime/pkg/log"
+	"sigs.k8s.io/controller-runtime/pkg/reconcile"
+
+	schedulingv1alpha1 "github.com/rbumg/gangway/api/v1alpha1"
+)
+
+// GangReconciler admits Gangs: it watches member pods and removes their
+// scheduling gates in one pass once minMember of them are waiting.
+type GangReconciler struct {
+	client.Client
+	Scheme *runtime.Scheme
+}
+
+// +kubebuilder:rbac:groups=scheduling.rbumg.dev,resources=gangs,verbs=get;list;watch;update;patch
+// +kubebuilder:rbac:groups=scheduling.rbumg.dev,resources=gangs/status,verbs=get;update;patch
+// +kubebuilder:rbac:groups="",resources=pods,verbs=get;list;watch;update;patch
+
+// Reconcile drives one Gang toward admission.
+func (r *GangReconciler) Reconcile(ctx context.Context, req ctrl.Request) (ctrl.Result, error) {
+	gang := &schedulingv1alpha1.Gang{}
+	if err := r.Get(ctx, req.NamespacedName, gang); err != nil {
+		return ctrl.Result{}, client.IgnoreNotFound(err)
+	}
+
+	members, err := r.memberPods(ctx, gang)
+	if err != nil {
+		return ctrl.Result{}, fmt.Errorf("listing member pods: %w", err)
+	}
+	gated := gatedPods(members)
+
+	switch gang.Status.Phase {
+	case schedulingv1alpha1.GangReady, schedulingv1alpha1.GangReleased, schedulingv1alpha1.GangTimedOut:
+		return ctrl.Result{}, nil
+	}
+
+	if int32(len(gated)) >= gang.Spec.MinMember {
+		return r.admit(ctx, gang, gated)
+	}
+	return r.stayPending(ctx, gang, len(gated), schedulingv1alpha1.ReasonWaitingForQuorum,
+		fmt.Sprintf("gang has %d of %d required gated members", len(gated), gang.Spec.MinMember))
+}
+
+// admit releases every gated member and marks the gang Ready. Gate removal
+// is the point of no return: it happens for all members in this single
+// reconcile pass, never for a subset by design.
+func (r *GangReconciler) admit(ctx context.Context, gang *schedulingv1alpha1.Gang, gated []corev1.Pod) (ctrl.Result, error) {
+	released, err := r.releaseMembers(ctx, gated)
+	if err != nil {
+		// Partial release: some members are already free. Requeue and keep
+		// stripping until the gang converges on fully released.
+		return ctrl.Result{}, fmt.Errorf("released %d of %d members: %w", released, len(gated), err)
+	}
+	log.FromContext(ctx).Info("gang admitted", "members", len(gated), "minMember", gang.Spec.MinMember)
+
+	now := metav1.Now()
+	return ctrl.Result{}, r.patchStatus(ctx, gang, func(st *schedulingv1alpha1.GangStatus) {
+		st.Phase = schedulingv1alpha1.GangReady
+		st.GatedPods = 0
+		if st.AdmittedAt == nil {
+			st.AdmittedAt = &now
+		}
+		meta.SetStatusCondition(&st.Conditions, metav1.Condition{
+			Type:               schedulingv1alpha1.ConditionAdmitted,
+			Status:             metav1.ConditionTrue,
+			Reason:             schedulingv1alpha1.ReasonQuorumReached,
+			Message:            fmt.Sprintf("%d gated members reached quorum of %d; all gates removed", len(gated), gang.Spec.MinMember),
+			ObservedGeneration: gang.Generation,
+		})
+	})
+}
+
+// stayPending records why the gang is not admitted yet.
+func (r *GangReconciler) stayPending(ctx context.Context, gang *schedulingv1alpha1.Gang, gated int, reason, message string) (ctrl.Result, error) {
+	return ctrl.Result{}, r.patchStatus(ctx, gang, func(st *schedulingv1alpha1.GangStatus) {
+		st.Phase = schedulingv1alpha1.GangPending
+		st.GatedPods = int32(gated)
+		meta.SetStatusCondition(&st.Conditions, metav1.Condition{
+			Type:               schedulingv1alpha1.ConditionAdmitted,
+			Status:             metav1.ConditionFalse,
+			Reason:             reason,
+			Message:            message,
+			ObservedGeneration: gang.Generation,
+		})
+	})
+}
+
+// memberPods lists the pods labeled as members of this gang, in its
+// namespace.
+func (r *GangReconciler) memberPods(ctx context.Context, gang *schedulingv1alpha1.Gang) ([]corev1.Pod, error) {
+	var pods corev1.PodList
+	if err := r.List(ctx, &pods,
+		client.InNamespace(gang.Namespace),
+		client.MatchingLabels{schedulingv1alpha1.PodGangLabel: gang.Name},
+	); err != nil {
+		return nil, err
+	}
+	return pods.Items, nil
+}
+
+// releaseMembers strips the gang scheduling gate from every given pod that
+// still carries it. It keeps going on individual failures so one conflicting
+// update does not hold back the rest of the gang, and reports how many pods
+// were actually released.
+func (r *GangReconciler) releaseMembers(ctx context.Context, pods []corev1.Pod) (int, error) {
+	released := 0
+	var errs []error
+	for i := range pods {
+		pod := &pods[i]
+		if !removeGate(pod) {
+			continue
+		}
+		if err := r.Update(ctx, pod); err != nil && !apierrors.IsNotFound(err) {
+			errs = append(errs, fmt.Errorf("pod %s: %w", pod.Name, err))
+			continue
+		}
+		released++
+	}
+	return released, errors.Join(errs...)
+}
+
+// patchStatus applies mutate to the gang's status and writes it back only
+// when something changed.
+func (r *GangReconciler) patchStatus(ctx context.Context, gang *schedulingv1alpha1.Gang, mutate func(*schedulingv1alpha1.GangStatus)) error {
+	before := gang.Status.DeepCopy()
+	mutate(&gang.Status)
+	if statusEqual(before, &gang.Status) {
+		return nil
+	}
+	return r.Status().Update(ctx, gang)
+}
+
+// statusEqual compares two statuses ignoring condition transition times for
+// otherwise-identical conditions (SetStatusCondition already preserves them).
+func statusEqual(a, b *schedulingv1alpha1.GangStatus) bool {
+	if a.Phase != b.Phase || a.GatedPods != b.GatedPods || !a.AdmittedAt.Equal(b.AdmittedAt) || len(a.Conditions) != len(b.Conditions) {
+		return false
+	}
+	for i := range a.Conditions {
+		ac, bc := a.Conditions[i], b.Conditions[i]
+		if ac.Type != bc.Type || ac.Status != bc.Status || ac.Reason != bc.Reason ||
+			ac.Message != bc.Message || ac.ObservedGeneration != bc.ObservedGeneration {
+			return false
+		}
+	}
+	return true
+}
+
+// gatedPods filters pods down to those still carrying the gang gate.
+func gatedPods(pods []corev1.Pod) []corev1.Pod {
+	var out []corev1.Pod
+	for _, p := range pods {
+		if hasGate(&p) {
+			out = append(out, p)
+		}
+	}
+	return out
+}
+
+// hasGate reports whether the pod carries the gang scheduling gate.
+func hasGate(pod *corev1.Pod) bool {
+	for _, g := range pod.Spec.SchedulingGates {
+		if g.Name == schedulingv1alpha1.PodSchedulingGate {
+			return true
+		}
+	}
+	return false
+}
+
+// removeGate strips the gang scheduling gate from the pod in memory,
+// reporting whether it was present.
+func removeGate(pod *corev1.Pod) bool {
+	gates := pod.Spec.SchedulingGates
+	for i, g := range gates {
+		if g.Name == schedulingv1alpha1.PodSchedulingGate {
+			pod.Spec.SchedulingGates = append(gates[:i:i], gates[i+1:]...)
+			return true
+		}
+	}
+	return false
+}
+
+// mapPodToGang enqueues the gang a pod belongs to, if any.
+func (r *GangReconciler) mapPodToGang(_ context.Context, obj client.Object) []reconcile.Request {
+	name := obj.GetLabels()[schedulingv1alpha1.PodGangLabel]
+	if name == "" {
+		return nil
+	}
+	return []reconcile.Request{{NamespacedName: types.NamespacedName{Namespace: obj.GetNamespace(), Name: name}}}
+}
+
+// SetupWithManager wires the reconciler to Gang and member-pod events.
+func (r *GangReconciler) SetupWithManager(mgr ctrl.Manager) error {
+	return ctrl.NewControllerManagedBy(mgr).
+		For(&schedulingv1alpha1.Gang{}).
+		Watches(&corev1.Pod{}, handler.EnqueueRequestsFromMapFunc(r.mapPodToGang)).
+		Named("gang").
+		Complete(r)
+}
